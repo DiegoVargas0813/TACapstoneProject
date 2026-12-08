@@ -1,148 +1,180 @@
-# Error reproduction 
+# Debug Report – Gateway Network Troubleshooting
 
-## Passing Test
-```bash
-python3 week11/day01/test_acceptance.py \
-  build/gateway gateway/schema.sql --scenario normal
-```
+## 1. Incident Description
 
-**Result:**
-```bash
-PASS normal: ISO responses, routing and persistence
-```
+The gateway was unable to return a response to the client when forwarding requests to the authorizer.
 
-## Failing Test
-```bash
-python3 week11/day01/test_acceptance.py \
-  build/gateway gateway/schema.sql --scenario local
-```
-**Result:**
+Requests sent directly to the authorizer worked correctly, while requests sent through the gateway resulted in a timeout. Locally rejected transactions were reported to still work as expected.
 
-```bash
-Traceback (most recent call last):
-  File "/workspace/week11/TACapstoneProject/week11/day01/test_acceptance.py", line 174, in <module>
-    main()
-  File "/workspace/week11/TACapstoneProject/week11/day01/test_acceptance.py", line 156, in main
-    assert actual_rows == expected_rows, (
-           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-AssertionError: SQLite mismatch:
-expected=[('005001', 'DECLINED', '61'), ('005002', 'DECLINED', '14'), ('005003', 'DECLINED', '03')]
-actual=[('005001', 'PENDING', None), ('005002', 'PENDING', None), ('005003', 'PENDING', None)]
-```
+The objective was to identify the cause of the communication failure and correct it without affecting existing functionality.
 
-## Symptoms
-Transactions with STAN numbers 005001,005002 and 005003 have a status of PENDING instead of DECLINED and are missing a reason code in the database.
+## 2. Reproducing the Issue
 
-## Hypothesis
-The logic to update the tables after running local checks that lead to a rejection is not updating the tables.
+The authorizer and gateway were started using the provided simulator and project configuration.
 
-# GDB Debugging
+Two tests were performed:
 
+- Client connected directly to the authorizer on port 8583.
+- Client connected through the gateway on port 8584.
 
-## Session::record_transaction
-Based on the initial assumption, the ```record_transaction()``` function was set as a breakpoint.
+The direct connection worked correctly, while the connection through the gateway failed to return a response.
 
+During the investigation, the gateway timeout was temporarily increased to 30 seconds to allow enough time to collect diagnostic information.
+
+## 3. Investigation Process
+
+### Process Inspection – `ps`
+
+The following commands were used to inspect the running processes and gateway threads:
 
 ```bash
-(gdb) break payment_gateway::Session::record_transaction
-Breakpoint 1 at 0x1efeb: file /workspace/week11/TACapstoneProject/gateway/src/session.cpp, line 56.
-(gdb) run
-Starting program: /workspace/week11/TACapstoneProject/build/gateway 127.0.0.1:8500 127.0.0.1:8501
-[Thread debugging using libthread_db enabled]
-Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
-[gateway] Listening on 127.0.0.1:8500
-[New Thread 0x7ffff795c6c0 (LWP 40460)]
-[Switching to Thread 0x7ffff795c6c0 (LWP 40460)]
-
-Thread 2 "gateway" hit Breakpoint 1, payment_gateway::Session::record_transaction (this=0x7ffff0000cd0, msg=..., direction=0x555555587ac8 "request")
-    at /workspace/week11/TACapstoneProject/gateway/src/session.cpp:56
-56          if(!database_)return;
+ps -eo pid,ppid,stat,etime,args
+ps -L -p 4683 -o pid,tid,stat,wchan:24,comm
 ```
 
-Then the current contents of our parsed message where inspected.
+**Findings:**
+
+- Both the gateway and authorizer were running.
+- The gateway successfully created worker threads.
+- A worker thread remained waiting during the failed transaction.
+
+This indicated that the gateway was still operational but waiting for an event.
+
+### Socket Inspection – `ss`
 
 ```bash
- info args
-this = 0x7ffff0000cd0
-msg = @0x7ffff7957d80: {mti = "0100", present = {_M_elems = {false, false, true, false, true, false, false, false, false, false, false, true, false, true, false <repeats 23 times>, true, 
-      false, false, false, false, true, false <repeats 86 times>}}, fields = {_M_elems = {"", "", "4", '1' <repeats 15 times>, "", "000001000000", "", "", "", "", "", "", "005001", "", "1207", 
-      "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "000000005001", "", "", "", "", "MERCHANT0000001", "", "", "", "", "", "", "", "", "", "", "", 
-      "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", 
-      "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""}}}
-direction = 0x555555587ac8 "request"
+ss -tanp '( sport = :8583 or dport = :8583 or sport = :8584 or dport = :8584 )'
 ```
 
-To this point everything looks good. 
+**Findings:**
 
-Then, we finished the exection of record_transaction and go back to where it was called.
+- Both services were listening on their expected ports.
+- Both TCP connections reached the `ESTAB` state.
+- No accumulated data was observed in the receiving or sending queues.
+
+This confirmed that TCP connections were being established successfully.
+
+### System Call Inspection – `strace`
+
+The gateway was launched under `strace` because attaching to the running process was restricted by the Docker environment.
+
 ```bash
-(gdb) finish
-Run till exit from #0  payment_gateway::Session::record_transaction (this=0x7ffff0000cd0, msg=..., direction=0x555555587ac8 "request")
-    at /workspace/week11/TACapstoneProject/gateway/src/session.cpp:56
-payment_gateway::Session::start (this=0x7ffff0000cd0) at /workspace/week11/TACapstoneProject/gateway/src/session.cpp:303
-303                         record_transaction(response,"request");
-(gdb) list
-298                 if(!reason.empty()) {
-299                     const auto response=make_decline(request,reason);
-300                     std::string output=framed(parser.compose(response));
-301                     try {
-302                         record_transaction(request,"request");
-303                         record_transaction(response,"request");
-304                     } catch(const std::exception& e) {
-305                         log(std::string("Decline persistence error: ")+e.what());
-306                     }
-307                     if(!write_exact(client_.native_handle(),output,client_timeout))break;
-(gdb) 
+ISO8583_DB_PATH="$PWD/gateway/lab.sqlite" \
+ISO8583_UPSTREAM_TIMEOUT_MS=30000 \
+strace -f -yy -tt -T \
+-e trace=network,poll,ppoll,close \
+-o gateway_trace.log \
+gateway/build/gateway 127.0.0.1:8584 127.0.0.1:8583
 ```
 
-Here we notice something odd. Lines 302 and 303 of session.cpp use the same direction.
-```
-record_transaction(request,"request");
-record_transaction(response,"request");
+**Relevant output (shortened):**
+
+```text
+recvfrom(7, "\0<", 2, ...) = 2
+recvfrom(7, "0800...", 60, ...) = 60
+sendto(13, "\0>0800...", 62, ...) = 62
+poll([{fd=13, events=POLLIN}], ...) = 0 (Timeout)
 ```
 
-We reach the ```record_transaction()``` execution in line 303 and we extract the following information.
+**Findings:**
+
+- The gateway successfully received the client's request.
+- The gateway successfully connected and sent data to the authorizer.
+- The framing header changed when the message was forwarded.
+- The gateway waited for a response until the timeout expired.
+
+This suggested that the problem was related to the construction of the forwarded message.
+
+### Network Traffic Inspection – `tcpdump`
+
 ```bash
-(gdb) print msg.mti
-$1 = "0110"
-(gdb) print direction
-$2 = 0x555555587ac8 "request"
-(gdb) print msg.fields[11]
-$3 = "005001"
-(gdb) print msg.fields[39]
-$4 = "61"
-(gdb) list 55,74
+tcpdump -i lo -nn -s 96 -w lab.pcap \
+'tcp port 8583 or tcp port 8584'
 ```
 
-The MTI and fields act like a response but it has a direction of request.
+The captured packets were inspected using:
 
-Checking ```record_transaaction()``` more in deptch we noticed the following.
-```
-(gdb) print is_request
-$5 = true
-(gdb) print operation
-$6 = 0x0
-(gdb) next
-118     }
-```
-
-# The root cause
-We can now determine the source of the error. The line 303 in session.cpp should set the direction to response, otherwise the loop inside ```record_transactio()``` is unable to match the operation which leads to an early return of the function. Thus never executing the logic to update the DB.
-
-
-# Final Test
 ```bash
-Test project /workspace/week11/TACapstoneProject/build
-    Start 1: parser_complete
-1/1 Test #1: parser_complete ..................   Passed    0.01 sec
-
-100% tests passed, 0 tests failed out of 1
-
-Total Test time (real) =   0.02 sec
-root@cf82e9da55ce:/workspace/week11/TACapstoneProject# 
-root@cf82e9da55ce:/workspace/week11/TACapstoneProject# python3 week11/day01/test_acceptance.py \
-build/gateway gateway/schema.sql --scenario normal
-PASS normal: ISO responses, routing and persistence
-root@cf82e9da55ce:/workspace/week11/TACapstoneProject# python3 week11/day01/test_acceptance.py   build/gateway gateway/schema.sql --scenario local
-PASS local: ISO responses, routing and persistence
+tcpdump -nn -tttt -X -r lab.pcap
 ```
+
+**Findings:**
+
+| Property | Incoming message | Forwarded message |
+|---|---|---|
+| Framing header | 003C | 003E |
+| Declared payload length | 60 bytes | 62 bytes |
+| Actual payload length | 60 bytes | 60 bytes |
+| Total frame length | 62 bytes | 62 bytes |
+
+The capture confirmed that the gateway was sending an incorrect framing header.
+
+The authorizer acknowledged the TCP data but did not return an ISO 8583 response. The gateway closed the connections after the timeout expired.
+
+The capture was limited to 96 bytes per packet, which was sufficient to inspect the framing headers but not the complete message contents.
+
+## 4. Root Cause
+
+The issue was identified in `gateway/src/session.cpp`, inside the `prepare_upstream_frame()` function.
+
+```cpp
+std::string prepare_upstream_frame(const std::string& message) {
+    const std::string_view body(message.data()+2,message.size()-2);
+    return encode_frame(body,message.size());
+}
+```
+
+The function correctly extracted the message payload but incorrectly used the size of the entire frame when generating the new header.
+
+This included the two bytes belonging to the framing header itself.
+
+As a result, the authorizer expected two additional bytes that were never sent. The gateway waited for a response while the authorizer was expected to be waiting for the remaining message bytes.
+
+## 5. Implemented Correction
+
+The length calculation was corrected to use only the payload size.
+
+**Before:**
+
+```cpp
+return encode_frame(body,message.size());
+```
+
+**After:**
+
+```cpp
+return encode_frame(body,body.size());
+```
+
+This ensures that the framing header accurately represents the length of the ISO 8583 payload.
+
+No changes were made to the simulator or the existing timeout logic.
+
+## 6. Validation
+
+The gateway was recompiled using:
+
+```bash
+cmake --build gateway/build -j2
+```
+
+The gateway was restarted using its normal timeout configuration, and the previously failing client test was repeated.
+
+| Validation | Result |
+|---|---|
+| Gateway compilation | PASS |
+| Request forwarding | PASS |
+| Response received by client | PASS |
+| Previously observed timeout | No longer present |
+| Normal timeout configuration restored | PASS |
+| Full regression testing | Pending confirmation |
+
+The previously failing communication scenario worked successfully after the correction.
+
+## 7. Conclusion
+
+The incident was caused by an incorrect payload length calculation when forwarding messages to the authorizer, rather than a TCP connectivity problem.
+
+Using process inspection, socket inspection, system call tracing, and packet capture, the issue was progressively narrowed down to a specific instruction in the gateway source code.
+
+A one-line correction resolved the observed communication failure without requiring changes to the network configuration or authorizer.

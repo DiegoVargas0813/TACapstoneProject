@@ -1,18 +1,84 @@
-# W11D3 — Payment gateway starter project
+# RB-01 — Card Expiration Validation
 
-This is the existing gateway baseline for the capstone. See the student worksheet for the new requirement. All acceptance tests are instructor-only; write your own automated unit tests.
+## Overview
 
-## Build (Linux / WSL)
+This project extends the existing ISO 8583 payment gateway with card expiration validation according to the RB-01 business specification.
 
-Requires C++17, CMake, Boost headers, SQLite development headers and Python 3.
+Applicable requests containing DE14 are validated before forwarding:
 
-```sh
-cmake -S . -B build -DBUILD_TESTING=OFF
+- **DE39 = 54:** Expired card.
+- **DE39 = 30:** Missing or invalid date information.
+- **Valid expiration:** Continue normal transaction processing.
+
+Responses, reversals, advice messages, and requests without DE14 retain their existing behavior.
+
+## Requirements
+
+- C++17
+- CMake
+- Boost headers
+- SQLite3 development libraries
+- Python 3
+
+## Build
+
+From the project root, execute:
+
+```bash
+cmake -S . -B build -DBUILD_TESTING=ON
 cmake --build build -j2
-python3 tools/init_database.py --db gateway.sqlite
-ISO8583_DB_PATH="$PWD/gateway.sqlite" ./build/gateway 127.0.0.1:8500 127.0.0.1:8501
 ```
 
-Start the existing classroom authorizer on the configured upstream address before sending traffic. The gateway uses the existing two-byte length-prefixed ISO 8583 interface. The original CMake file is preserved; its original test target references instructor-only tests, so disable it for the initial build. Add your own test target as appropriate.
+## Run Unit Tests
 
-Submit the completed worksheet with the repository clone URL. Keep the implementation and runnable unit tests in your repository. Do not change the database schema for Day 3.
+Execute the following command to display individual test results:
+
+```bash
+./build/test_rb01
+```
+
+Alternatively, run the tests through CTest:
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+### Test Results
+
+```text
+Total tests: 28
+Passed: 28
+Failed: 0
+```
+
+The unit tests cover valid and expired cards, expiration boundaries, invalid dates, leap years, missing fields, applicable transaction types, and exempt messages.
+
+## Run Local Decline Integration Test
+
+Initialize the database:
+
+```bash
+python3 tools/init_database.py --db gateway.sqlite
+```
+
+Start the gateway:
+
+```bash
+ISO8583_DB_PATH="$PWD/gateway.sqlite" \
+./build/gateway 127.0.0.1:8500 127.0.0.1:8501
+```
+
+In a separate terminal, execute:
+
+```bash
+python3 tests/test_gateway_rb01.py
+```
+
+The gateway should return an `0110` response with DE39 set to `54`. No running upstream authorizer is required for this local rejection test.
+
+## Version Control
+
+- Baseline tag: `baseline`
+- Implementation branch: `ExpiryDateCheck`
+
+The existing parser, database schema, transport architecture, and unrelated business rules remain unchanged.

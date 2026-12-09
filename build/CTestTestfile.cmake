@@ -1,0 +1,8 @@
+# CMake generated Testfile for 
+# Source directory: /workspace/week11/TACapstoneProject
+# Build directory: /workspace/week11/TACapstoneProject/build
+# 
+# This file includes the relevant testing commands required for 
+# testing this directory and lists subdirectories to be tested as well.
+add_test(rb01 "/workspace/week11/TACapstoneProject/build/test_rb01")
+set_tests_properties(rb01 PROPERTIES  _BACKTRACE_TRIPLES "/workspace/week11/TACapstoneProject/CMakeLists.txt;19;add_test;/workspace/week11/TACapstoneProject/CMakeLists.txt;0;")

@@ -10,9 +10,7 @@ Permitted transactions continue to the authorizer, while unauthorized transactio
 
 ## Dependencies
 
-```bash
-sudo apt-get install cmake g++ libboost-dev libsqlite3-dev python3 sqlite3
-```
+Container from the class.
 
 ## Build
 

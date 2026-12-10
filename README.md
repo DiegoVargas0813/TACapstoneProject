@@ -1,84 +1,41 @@
-# RB-01 — Card Expiration Validation
+# Week 11 Day 4 — Gateway lab
 
-## Overview
-
-This project extends the existing ISO 8583 payment gateway with card expiration validation according to the RB-01 business specification.
-
-Applicable requests containing DE14 are validated before forwarding:
-
-- **DE39 = 54:** Expired card.
-- **DE39 = 30:** Missing or invalid date information.
-- **Valid expiration:** Continue normal transaction processing.
-
-Responses, reversals, advice messages, and requests without DE14 retain their existing behavior.
-
-## Requirements
-
-- C++17
-- CMake
-- Boost headers
-- SQLite3 development libraries
-- Python 3
+The supplied C++ gateway is the frozen Week 10 reference, without the new merchant permission enforcement. `schema.sql` has been extended with the new table and initial permission records. See the student worksheet for the requirements. All data in this lab is synthetic.
 
 ## Build
 
-From the project root, execute:
+Linux with C++17, CMake, Boost headers, SQLite development headers, and Python 3. On Ubuntu:
 
-```bash
-cmake -S . -B build -DBUILD_TESTING=ON
+```sh
+sudo apt-get install cmake g++ libboost-dev libsqlite3-dev python3 sqlite3
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j2
-```
-
-## Run Unit Tests
-
-Execute the following command to display individual test results:
-
-```bash
-./build/test_rb01
-```
-
-Alternatively, run the tests through CTest:
-
-```bash
 ctest --test-dir build --output-on-failure
+python3 tools/init_database.py --db payments.sqlite
 ```
 
-### Test Results
+## Manual integration environment
 
-```text
-Total tests: 28
-Passed: 28
-Failed: 0
+Open three terminals in this project directory. In terminal 1, start the local synthetic authorizer:
+
+```sh
+python3 tools/lab_peer.py authorizer --port 8501
 ```
 
-The unit tests cover valid and expired cards, expiration boundaries, invalid dates, leap years, missing fields, applicable transaction types, and exempt messages.
+In terminal 2, start the gateway:
 
-## Run Local Decline Integration Test
-
-Initialize the database:
-
-```bash
-python3 tools/init_database.py --db gateway.sqlite
+```sh
+ISO8583_DB_PATH="$PWD/payments.sqlite" ./build/gateway 127.0.0.1:8500 127.0.0.1:8501
 ```
 
-Start the gateway:
+In terminal 3, send synthetic traffic with the client. The following is simply an example of the command interface, not an acceptance test:
 
-```bash
-ISO8583_DB_PATH="$PWD/gateway.sqlite" \
-./build/gateway 127.0.0.1:8500 127.0.0.1:8501
+```sh
+python3 tools/lab_peer.py client --mti 0200 --de3 000000 --merchant MERCHANT0000001
 ```
 
-In a separate terminal, execute:
+Use `python3 tools/lab_peer.py client --help` to view its options. The peer supports the small set of fields needed for manual exercises; it is not a full NIBSS simulator. It records traffic reaching the authorizer and prints response codes at the client. Use unique correlation values for independent requests. Inspect the SQLite file and gateway logs to collect evidence. Change permissions only in the disposable lab database, not through the gateway.
 
-```bash
-python3 tests/test_gateway_rb01.py
-```
+The inherited `tests/test_gateway_integration.py` and `tests/public/test_persistence.py` are historical exercises from earlier gateway revisions, not the acceptance suite for this assignment. Their older assumptions may not match the current gateway or new permission rules. Use the CTest parser tests and your own integration evidence; the instructor evaluates the new policy with undisclosed tests.
 
-The gateway should return an `0110` response with DE39 set to `54`. No running upstream authorizer is required for this local rejection test.
-
-## Version Control
-
-- Baseline tag: `baseline`
-- Implementation branch: `ExpiryDateCheck`
-
-The existing parser, database schema, transport architecture, and unrelated business rules remain unchanged.
+Do not submit build output or the lab database. Submit source and build configuration in your Git repository, and complete the worksheet with the requested answers, evidence and clone URL.

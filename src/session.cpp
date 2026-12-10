@@ -5,7 +5,7 @@
 #include <cerrno>
 #include <chrono>
 #include <string_view>
-#include "rb01.hpp"
+
 #include "logger.hpp"
 #include "iso8583_parser.hpp"
 #include <stdexcept>
@@ -265,9 +265,7 @@ std::string decision(const ParsedMessage& request, Database* db) {
 }
 ParsedMessage make_decline(const ParsedMessage& request, const std::string& code) {
     ParsedMessage response{};
-    // Generate the corresponding response MTI.
-    response.mti = request.mti;
-    ++response.mti[2];
+    response.mti=request.mti=="0100" ? "0110" : "0210";
     for(int de : {11,13,37,41}) {
         if(request.present[de]) {
             response.present[de]=true;
@@ -289,26 +287,14 @@ void Session::start() {
             std::string input;
             if(!read_frame(client_.native_handle(),input,idle_timeout))break;
             auto started=std::chrono::steady_clock::now();
-            const auto received = std::time(nullptr);
-            std::tm receipt_utc{};
-            gmtime_r(&received, &receipt_utc);
-
-            const int receipt_year = receipt_utc.tm_year + 1900;
             ParsedMessage request{};
             try {request=parser.parse(input.substr(2));}
             catch(const ParseError& e) {
                 log(std::string("Malformed ISO payload, session closed: ")+e.what());
                 break;
             }
-            // Evaluate the new expiration rule.
-            std::string reason = check_expiration(request, receipt_year);
-
-            // Continue with existing rules if RB-01 does not reject.
-            bool local = (request.mti == "0100" || request.mti == "0200");
-
-            if (reason.empty() && local) {
-                reason = decision(request, database_.get());
-            }
+            bool local=(request.mti=="0100" || request.mti=="0200");
+            std::string reason=local ? decision(request,database_.get()) : "";
             if(!reason.empty()) {
                 const auto response=make_decline(request,reason);
                 std::string output=framed(parser.compose(response));

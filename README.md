@@ -1,41 +1,113 @@
-# Week 11 Day 4 — Gateway lab
+# ISO 8583 Gateway – Merchant Transaction Permissions
 
-The supplied C++ gateway is the frozen Week 10 reference, without the new merchant permission enforcement. `schema.sql` has been extended with the new table and initial permission records. See the student worksheet for the requirements. All data in this lab is synthetic.
+## Overview
+
+This project extends the existing ISO 8583 payment gateway with merchant transaction permission validation.
+
+The gateway checks the `merchant_permissions` table using a transaction identifier composed of the MTI and the first two characters of DE3.
+
+Permitted transactions continue to the authorizer, while unauthorized transaction types are rejected locally with response code `58`. Permission changes take effect without recompiling or restarting the gateway.
+
+## Dependencies
+
+```bash
+sudo apt-get install cmake g++ libboost-dev libsqlite3-dev python3 sqlite3
+```
 
 ## Build
 
-Linux with C++17, CMake, Boost headers, SQLite development headers, and Python 3. On Ubuntu:
-
-```sh
-sudo apt-get install cmake g++ libboost-dev libsqlite3-dev python3 sqlite3
+```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
 cmake --build build -j2
-ctest --test-dir build --output-on-failure
+```
+
+## Database initialization
+
+```bash
 python3 tools/init_database.py --db payments.sqlite
 ```
 
-## Manual integration environment
+This initializes the required tables and initial merchant permissions while preserving existing transaction records.
 
-Open three terminals in this project directory. In terminal 1, start the local synthetic authorizer:
+## Running the gateway
 
-```sh
+### Terminal 1 – Authorizer
+
+```bash
 python3 tools/lab_peer.py authorizer --port 8501
 ```
 
-In terminal 2, start the gateway:
+### Terminal 2 – Gateway
 
-```sh
-ISO8583_DB_PATH="$PWD/payments.sqlite" ./build/gateway 127.0.0.1:8500 127.0.0.1:8501
+```bash
+ISO8583_DB_PATH="$PWD/payments.sqlite" \
+./build/gateway 127.0.0.1:8500 127.0.0.1:8501
 ```
 
-In terminal 3, send synthetic traffic with the client. The following is simply an example of the command interface, not an acceptance test:
+### Terminal 3 – Client
 
-```sh
-python3 tools/lab_peer.py client --mti 0200 --de3 000000 --merchant MERCHANT0000001
+Run the following commands to test merchant permission validation.
+
+**Permitted transaction – Expected DE39=00**
+
+```bash
+python3 tools/lab_peer.py client --mti 0200 --de3 4F0000 --merchant MERCHANT0000001
 ```
 
-Use `python3 tools/lab_peer.py client --help` to view its options. The peer supports the small set of fields needed for manual exercises; it is not a full NIBSS simulator. It records traffic reaching the authorizer and prints response codes at the client. Use unique correlation values for independent requests. Inspect the SQLite file and gateway logs to collect evidence. Change permissions only in the disposable lab database, not through the gateway.
+**Transaction without permission – Expected DE39=58**
 
-The inherited `tests/test_gateway_integration.py` and `tests/public/test_persistence.py` are historical exercises from earlier gateway revisions, not the acceptance suite for this assignment. Their older assumptions may not match the current gateway or new permission rules. Use the CTest parser tests and your own integration evidence; the instructor evaluates the new policy with undisclosed tests.
+```bash
+python3 tools/lab_peer.py client --mti 0200 --de3 4F0000 --merchant MERCHANT0000003
+```
 
-Do not submit build output or the lab database. Submit source and build configuration in your Git repository, and complete the worksheet with the requested answers, evidence and clone URL.
+**Another permitted transaction type – Expected DE39=00**
+
+```bash
+python3 tools/lab_peer.py client --mti 0200 --de3 200000 --merchant MERCHANT0000001
+```
+
+## Live permission changes
+
+With the gateway running, remove a merchant's permission:
+
+```bash
+sqlite3 payments.sqlite "DELETE FROM merchant_permissions WHERE merchant_ref='MERCHANT0000001' AND transaction_type='02004F';"
+```
+
+Repeat the first permitted transaction test. The expected response is now `58`.
+
+Restore the permission:
+
+```bash
+sqlite3 payments.sqlite "INSERT OR IGNORE INTO merchant_permissions VALUES ('MERCHANT0000001', '02004F');"
+```
+
+Repeat the transaction. The expected response is `00`.
+
+## Database verification
+
+View merchant permissions:
+
+```bash
+sqlite3 -header -column payments.sqlite "SELECT * FROM merchant_permissions;"
+```
+
+View transaction outcomes:
+
+```bash
+sqlite3 -header -column payments.sqlite "SELECT stan, merchant_ref, operation, status, outcome_code FROM transactions;"
+```
+
+## Automated tests
+
+```bash
+ctest --test-dir build --output-on-failure
+```
+
+## Implementation scope
+
+- Merchant permission validation for `0100` and `0200` requests.
+- Local rejection with response code `58`.
+- Dynamic permission lookup using SQLite.
+- Preservation of existing validations and transaction records.
+- Existing advice, reversal and network management flows remain unchanged.
